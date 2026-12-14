@@ -1,0 +1,112 @@
+name: Compilar Paloma
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version de DAVx5, p. ej. v4.5.22-ose (vacio = la mas reciente)"
+        required: false
+        default: ""
+  schedule:
+    # Todos los dias a las 6:19 a. m. hora de Mexico (12:19 UTC)
+    - cron: "19 12 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    outputs:
+      compilar: ${{ steps.r.outputs.compilar }}
+      version: ${{ steps.r.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PEDIDA: ${{ github.event.inputs.version }}
+        run: |
+          if [ -n "$PEDIDA" ]; then
+            VER="$PEDIDA"
+          else
+            # ultima version estable (sin beta/rc) de la edicion libre "-ose"
+            VER=$(gh api "repos/bitfireAT/davx5-ose/releases?per_page=30" \
+              --jq '[.[] | select(.draft == false and .prerelease == false and (.tag_name | endswith("-ose")))][0].tag_name')
+          fi
+          if [ -z "$VER" ] || [ "$VER" = "null" ]; then
+            echo "No se encontro la version de DAVx5"; exit 1
+          fi
+          ANTERIOR=$(cat ultima-version.txt 2>/dev/null || echo ninguna)
+          echo "DAVx5: $VER | ultima compilada: $ANTERIOR"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$VER" != "$ANTERIOR" ]; then
+            echo "compilar=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "compilar=false" >> "$GITHUB_OUTPUT"
+            echo "Sin version nueva, no se compila."
+          fi
+
+  compilar:
+    needs: revisar
+    if: needs.revisar.outputs.compilar == 'true'
+    runs-on: ubuntu-latest
+    env:
+      VER: ${{ needs.revisar.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bajar DAVx5 (con traducciones)
+        run: |
+          git clone --depth 1 --branch "$VER" --recurse-submodules --shallow-submodules \
+            https://github.com/bitfireAT/davx5-ose.git original
+
+      - name: Convertir en Paloma
+        run: python3 preparar.py original
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Compilar y firmar (clave colibri)
+        working-directory: original
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: colibri
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/clave.p12"
+          export ANDROID_KEYSTORE="$RUNNER_TEMP/clave.p12"
+          chmod +x gradlew
+          ./gradlew --no-daemon app-ose:assembleOseRelease
+          rm -f "$RUNNER_TEMP/clave.p12"
+
+      - name: Revisar firma
+        run: |
+          ls -la original/app-ose/build/outputs/apk/ose/release/
+          APK=$(ls original/app-ose/build/outputs/apk/ose/release/*.apk | head -1)
+          cp "$APK" Paloma.apk
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs Paloma.apk | head -3
+
+      - name: Publicar en Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${VER}-${{ github.run_number }}"
+          gh release create "$TAG" Paloma.apk \
+            --title "Paloma $VER (compilacion ${{ github.run_number }})" \
+            --notes "Basada en DAVx5 $VER (edicion libre)."
+
+      - name: Guardar version compilada
+        run: |
+          echo "$VER" > ultima-version.txt
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add ultima-version.txt
+          git commit -m "Paloma $VER" || echo "Sin cambios"
+          git push
